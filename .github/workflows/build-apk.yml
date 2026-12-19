@@ -1,0 +1,431 @@
+name: Build APK
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Prepare app
+        run: |
+          mkdir -p www
+          cp index.html www/index.html
+          npm init -y
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/share@6 @capacitor/filesystem@6
+          npx cap init Philloke pk.philloke.shop --web-dir www
+          npx cap add android
+          sed -i 's#<application#<uses-permission android:name="android.permission.CAMERA" />\n    <application#' android/app/src/main/AndroidManifest.xml
+      - name: Add native code (Google Drive backup and printing)
+        run: |
+          D=android/app/src/main/java/pk/philloke/shop
+          mkdir -p $D
+          cat > $D/MainActivity.java <<'JEOF'
+          package pk.philloke.shop;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              registerPlugin(PhillokeNative.class);
+              super.onCreate(savedInstanceState);
+            }
+          }
+          JEOF
+          cat > $D/DriveHelper.java <<'JEOF'
+          package pk.philloke.shop;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import com.google.android.gms.auth.api.identity.AuthorizationRequest;
+          import com.google.android.gms.auth.api.identity.AuthorizationResult;
+          import com.google.android.gms.auth.api.identity.Identity;
+          import com.google.android.gms.common.api.Scope;
+          import com.google.android.gms.tasks.Tasks;
+          import java.io.*;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          public class DriveHelper {
+            static final String SCOPE = "https://www.googleapis.com/auth/drive.appdata";
+            static final int KEEP = 30;
+
+            static SharedPreferences sp(Context c) { return c.getSharedPreferences("phil_drive", Context.MODE_PRIVATE); }
+            static void st(Context c, String s, String m) { sp(c).edit().putString("status", s).putString("msg", m).apply(); }
+
+            static AuthorizationRequest req() {
+              return AuthorizationRequest.builder().setRequestedScopes(Arrays.asList(new Scope(SCOPE))).build();
+            }
+
+            /** Returns an access token, or null when the user must grant access again. Call only from a background thread. */
+            static String token(Context c) throws Exception {
+              AuthorizationResult r = Tasks.await(Identity.getAuthorizationClient(c).authorize(req()));
+              return r.hasResolution() ? null : r.getAccessToken();
+            }
+
+            static byte[] readAll(InputStream in) throws IOException {
+              ByteArrayOutputStream b = new ByteArrayOutputStream();
+              byte[] t = new byte[8192];
+              int n;
+              while ((n = in.read(t)) > 0) b.write(t, 0, n);
+              return b.toByteArray();
+            }
+
+            static String http(String method, String url, String token, String ctype, byte[] body) throws Exception {
+              HttpURLConnection h = (HttpURLConnection) new URL(url).openConnection();
+              h.setRequestMethod(method);
+              h.setConnectTimeout(20000);
+              h.setReadTimeout(60000);
+              h.setRequestProperty("Authorization", "Bearer " + token);
+              if (body != null) {
+                h.setDoOutput(true);
+                h.setRequestProperty("Content-Type", ctype);
+                try (OutputStream o = h.getOutputStream()) { o.write(body); }
+              }
+              int code = h.getResponseCode();
+              InputStream in = code >= 400 ? h.getErrorStream() : h.getInputStream();
+              String s = in == null ? "" : new String(readAll(in), StandardCharsets.UTF_8);
+              if (code >= 400) throw new IOException("Drive error " + code + ": " + s);
+              return s;
+            }
+
+            static JSONArray list(String token) throws Exception {
+              String u = "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&orderBy=createdTime%20desc&pageSize=100&fields=files(id,name,createdTime,size)";
+              return new JSONObject(http("GET", u, token, null, null)).getJSONArray("files");
+            }
+
+            static void upload(String token, String name, String json) throws Exception {
+              JSONArray fs = list(token);
+              String id = null;
+              for (int i = 0; i < fs.length(); i++) {
+                if (name.equals(fs.getJSONObject(i).getString("name"))) id = fs.getJSONObject(i).getString("id");
+              }
+              String b = "phil" + System.currentTimeMillis();
+              String meta = id == null ? "{\"name\":\"" + name + "\",\"parents\":[\"appDataFolder\"]}" : "{\"name\":\"" + name + "\"}";
+              String body = "--" + b + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + meta
+                  + "\r\n--" + b + "\r\nContent-Type: application/json\r\n\r\n" + json + "\r\n--" + b + "--";
+              String url = id == null
+                  ? "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
+                  : "https://www.googleapis.com/upload/drive/v3/files/" + id + "?uploadType=multipart";
+              http(id == null ? "POST" : "PATCH", url, token, "multipart/related; boundary=" + b, body.getBytes(StandardCharsets.UTF_8));
+              // Retention: keep the newest KEEP backups, delete only older ones.
+              fs = list(token);
+              for (int i = KEEP; i < fs.length(); i++) {
+                http("DELETE", "https://www.googleapis.com/drive/v3/files/" + fs.getJSONObject(i).getString("id"), token, null, null);
+              }
+            }
+
+            /** Returns "ok", "nosnap", "reauth" or "fail". */
+            static synchronized String backup(Context c) {
+              st(c, "Backing up", "");
+              try {
+                File f = new File(c.getFilesDir(), "snapshot.json");
+                if (!f.exists() || f.length() < 10) { st(c, "Failed", "No data yet. Open the app once."); return "nosnap"; }
+                String json;
+                try (FileInputStream in = new FileInputStream(f)) { json = new String(readAll(in), StandardCharsets.UTF_8); }
+                String t = token(c);
+                if (t == null) { st(c, "Failed", "Reconnect Google Drive in Settings."); return "reauth"; }
+                String name = "Philloke-Backup-" + new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date()) + ".json";
+                upload(t, name, json);
+                sp(c).edit().putLong("last", System.currentTimeMillis()).apply();
+                st(c, "Successful", "");
+                return "ok";
+              } catch (Exception e) {
+                st(c, "Failed", String.valueOf(e.getMessage()));
+                return "fail";
+              }
+            }
+          }
+          JEOF
+          cat > $D/DriveWorker.java <<'JEOF'
+          package pk.philloke.shop;
+
+          import android.content.Context;
+          import androidx.annotation.NonNull;
+          import androidx.work.Worker;
+          import androidx.work.WorkerParameters;
+
+          public class DriveWorker extends Worker {
+            public DriveWorker(@NonNull Context c, @NonNull WorkerParameters p) { super(c, p); }
+
+            @NonNull
+            @Override
+            public Result doWork() {
+              String r = DriveHelper.backup(getApplicationContext());
+              return r.equals("fail") ? Result.retry() : Result.success();
+            }
+          }
+          JEOF
+          cat > $D/PhillokeNative.java <<'JEOF'
+          package pk.philloke.shop;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.print.PrintAttributes;
+          import android.print.PrintManager;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import androidx.work.Constraints;
+          import androidx.work.ExistingPeriodicWorkPolicy;
+          import androidx.work.ExistingWorkPolicy;
+          import androidx.work.NetworkType;
+          import androidx.work.OneTimeWorkRequest;
+          import androidx.work.PeriodicWorkRequest;
+          import androidx.work.WorkManager;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import com.google.android.gms.auth.api.identity.Identity;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.net.URLEncoder;
+          import java.nio.charset.StandardCharsets;
+          import java.util.concurrent.TimeUnit;
+          import org.json.JSONArray;
+
+          @CapacitorPlugin(name = "PhillokeNative", requestCodes = {9001})
+          public class PhillokeNative extends Plugin {
+            private WebView printView;
+
+            private Constraints net() {
+              return new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build();
+            }
+
+            private void schedule() {
+              WorkManager.getInstance(getContext()).enqueueUniquePeriodicWork("phil_daily", ExistingPeriodicWorkPolicy.KEEP,
+                  new PeriodicWorkRequest.Builder(DriveWorker.class, 24, TimeUnit.HOURS).setConstraints(net()).build());
+            }
+
+            private void enqueueOnce() {
+              WorkManager.getInstance(getContext()).enqueueUniqueWork("phil_once", ExistingWorkPolicy.REPLACE,
+                  new OneTimeWorkRequest.Builder(DriveWorker.class).setConstraints(net()).build());
+            }
+
+            @PluginMethod
+            public void setSnapshot(PluginCall call) {
+              final String j = call.getString("json");
+              if (j == null || j.length() < 10) { call.reject("Empty snapshot"); return; }
+              new Thread(() -> {
+                try {
+                  File tmp = new File(getContext().getFilesDir(), "snapshot.tmp");
+                  try (FileOutputStream o = new FileOutputStream(tmp)) { o.write(j.getBytes(StandardCharsets.UTF_8)); }
+                  tmp.renameTo(new File(getContext().getFilesDir(), "snapshot.json"));
+                  call.resolve();
+                } catch (Exception e) { call.reject(String.valueOf(e.getMessage())); }
+              }).start();
+            }
+
+            private void connected(PluginCall call) {
+              DriveHelper.sp(getContext()).edit().putBoolean("on", true).apply();
+              DriveHelper.st(getContext(), "Connected", "");
+              schedule();
+              enqueueOnce();
+              JSObject o = new JSObject();
+              o.put("ok", true);
+              call.resolve(o);
+            }
+
+            @PluginMethod
+            public void driveConnect(PluginCall call) {
+              Identity.getAuthorizationClient(getActivity()).authorize(DriveHelper.req())
+                  .addOnSuccessListener(r -> {
+                    if (r.hasResolution()) {
+                      saveCall(call);
+                      try {
+                        getActivity().startIntentSenderForResult(r.getPendingIntent().getIntentSender(), 9001, null, 0, 0, 0);
+                      } catch (Exception e) { freeSavedCall(); call.reject(String.valueOf(e.getMessage())); }
+                    } else {
+                      connected(call);
+                    }
+                  })
+                  .addOnFailureListener(e -> call.reject("Authorization failed: " + e.getMessage()));
+            }
+
+            @Override
+            protected void handleOnActivityResult(int requestCode, int resultCode, Intent data) {
+              super.handleOnActivityResult(requestCode, resultCode, data);
+              if (requestCode != 9001) return;
+              PluginCall call = getSavedCall();
+              if (call == null) return;
+              if (resultCode != Activity.RESULT_OK) { call.reject("Permission was not granted"); freeSavedCall(); return; }
+              try {
+                Identity.getAuthorizationClient(getActivity()).getAuthorizationResultFromIntent(data);
+                connected(call);
+              } catch (Exception e) { call.reject(String.valueOf(e.getMessage())); }
+              freeSavedCall();
+            }
+
+            @PluginMethod
+            public void driveDisconnect(PluginCall call) {
+              WorkManager.getInstance(getContext()).cancelUniqueWork("phil_daily");
+              WorkManager.getInstance(getContext()).cancelUniqueWork("phil_once");
+              DriveHelper.sp(getContext()).edit().putBoolean("on", false).apply();
+              DriveHelper.st(getContext(), "Not connected", "");
+              call.resolve();
+            }
+
+            @PluginMethod
+            public void driveStatus(PluginCall call) {
+              SharedPreferences p = DriveHelper.sp(getContext());
+              JSObject o = new JSObject();
+              o.put("on", p.getBoolean("on", false));
+              o.put("status", p.getString("status", "Not connected"));
+              o.put("msg", p.getString("msg", ""));
+              o.put("last", p.getLong("last", 0));
+              call.resolve(o);
+            }
+
+            @PluginMethod
+            public void driveBackupNow(PluginCall call) {
+              new Thread(() -> {
+                String r = DriveHelper.backup(getContext());
+                if (r.equals("ok")) { JSObject o = new JSObject(); o.put("result", r); call.resolve(o); }
+                else {
+                  if (r.equals("fail")) enqueueOnce();
+                  call.reject(DriveHelper.sp(getContext()).getString("msg", "Backup failed"));
+                }
+              }).start();
+            }
+
+            @PluginMethod
+            public void catchUp(PluginCall call) {
+              SharedPreferences p = DriveHelper.sp(getContext());
+              if (p.getBoolean("on", false)) {
+                schedule();
+                if (System.currentTimeMillis() - p.getLong("last", 0) > 24L * 3600 * 1000) enqueueOnce();
+              }
+              call.resolve();
+            }
+
+            @PluginMethod
+            public void driveList(PluginCall call) {
+              new Thread(() -> {
+                try {
+                  String t = DriveHelper.token(getContext());
+                  if (t == null) { call.reject("Reconnect Google Drive first"); return; }
+                  JSONArray a = DriveHelper.list(t);
+                  JSObject o = new JSObject();
+                  o.put("files", a);
+                  call.resolve(o);
+                } catch (Exception e) { call.reject(String.valueOf(e.getMessage())); }
+              }).start();
+            }
+
+            @PluginMethod
+            public void driveDownload(PluginCall call) {
+              final String id = call.getString("id");
+              new Thread(() -> {
+                try {
+                  String t = DriveHelper.token(getContext());
+                  if (t == null) { call.reject("Reconnect Google Drive first"); return; }
+                  String s = DriveHelper.http("GET", "https://www.googleapis.com/drive/v3/files/" + URLEncoder.encode(id, "UTF-8") + "?alt=media", t, null, null);
+                  JSObject o = new JSObject();
+                  o.put("json", s);
+                  call.resolve(o);
+                } catch (Exception e) { call.reject(String.valueOf(e.getMessage())); }
+              }).start();
+            }
+
+            @PluginMethod
+            public void printHtml(PluginCall call) {
+              final String html = call.getString("html", "");
+              final String name = call.getString("name", "Philloke-Receipt");
+              getActivity().runOnUiThread(() -> {
+                printView = new WebView(getContext());
+                printView.setWebViewClient(new WebViewClient() {
+                  @Override
+                  public void onPageFinished(WebView v, String u) {
+                    PrintManager pm = (PrintManager) getActivity().getSystemService(Context.PRINT_SERVICE);
+                    pm.print(name, v.createPrintDocumentAdapter(name), new PrintAttributes.Builder().build());
+                    call.resolve();
+                  }
+                });
+                printView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
+              });
+            }
+          }
+          JEOF
+          python3 - <<'PYEOF'
+          p='android/app/build.gradle'
+          s=open(p).read()
+          s=s.replace('dependencies {','dependencies {\n    implementation "com.google.android.gms:play-services-auth:21.2.0"\n    implementation "androidx.work:work-runtime:2.9.1"',1)
+          open(p,'w').write(s)
+          PYEOF
+          npx cap sync android
+      - name: Build
+        run: |
+          base64 -d > debug.keystore <<'B64EOF'
+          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
+          B64EOF
+          mkdir -p ~/.android
+          cp debug.keystore ~/.android/debug.keystore
+          keytool -list -v -keystore ~/.android/debug.keystore -storepass android | grep SHA1 || true
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Philloke-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
